@@ -124,7 +124,9 @@ def format_exception(e):
         return str(e)
     exc = "".join(("[", type(e).__name__, "] "))
     if isinstance(e, requests.HTTPError):
-        resp = " - Server responded: %s" % e.response.text.strip().replace('\n', ': ') if e.response.text else ""
+        # an HTTPError need not carry a response (e.g. one raised without it)
+        text = e.response.text if e.response is not None else ""
+        resp = " - Server responded: %s" % text.strip().replace('\n', ': ') if text else ""
         return "".join((exc, str(e), resp))
     return "".join((exc, str(e)))
 
