@@ -18,7 +18,8 @@ def get_credential(host,
                    requested_scope=None,
                    force_scope_lookup=False,
                    match_scope_tag="deriva-all",
-                   update_bdbag_keychain=True):
+                   update_bdbag_keychain=True,
+                   client_credentials_file=DEFAULT_CLIENT_CREDENTIALS_FILE):
     """
     This function is used to get authorization credentials (in dict form) for use with various deriva-py API calls
     which take it as a parameter. A user must have already authenticated to the target host using either `deriva-auth`
@@ -40,11 +41,27 @@ def get_credential(host,
     :param update_bdbag_keychain: Updates the bdbag keychain file with the bearer token mapped to `host`. This is
         done to ensure that the bdbag keychain is updated when a refreshable bearer-token gets refreshed during the
         login check. Defaults to True.
+    :param client_credentials_file: Optional path to non-default location of the client-credentials file, which
+        holds the configuration of robots that mint and renew their own tokens. When it has an entry for `host`, the
+        result carries it under the key "client-credentials", which DerivaBinding.set_credentials() prefers to a
+        stored token. None skips the file.
     :return: A dict containing credential authorization values mapped by authorization type
     """
     # load deriva credential set first
     credentials = read_credential(credential_file or DEFAULT_CREDENTIAL_FILE, create_default=True)
     creds = credentials.get(host, credentials.get(host.lower(), dict()))
+
+    # a robot's configuration, if this host has one
+    if client_credentials_file is not None:
+        hosts = read_client_credentials(client_credentials_file)
+        entry = hosts.get(host, hosts.get(host.lower()))
+        if isinstance(entry, dict):
+            # the renewing credential re-reads an inline secret from this file at each renewal,
+            # so a rotated secret is picked up without a restart
+            entry = dict(entry)
+            entry["client_credentials_file"] = os.path.abspath(str(client_credentials_file))
+            creds = dict(creds)
+            creds["client-credentials"] = entry
 
     # load globus credentials and merge, if present
     if globus_credential_file is not None and \

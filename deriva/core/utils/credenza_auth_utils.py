@@ -1,13 +1,19 @@
+import os
 import sys
 import json
+import time
 import base64
 import logging
+import threading
 import traceback
 from argparse import SUPPRESS
 from pprint import pprint
-from requests.exceptions import HTTPError, ConnectionError
+from requests.auth import AuthBase
+from requests.exceptions import HTTPError, ConnectionError, RequestException
 from bdbag.fetch.auth import keychain as bdbkc
-from deriva.core import DEFAULT_CREDENTIAL_FILE, read_credential, write_credential, format_exception, BaseCLI, \
+from deriva.core import DEFAULT_CREDENTIAL_FILE, DEFAULT_CLIENT_CREDENTIALS_FILE, read_credential, \
+    update_credential, read_client_credentials, update_client_credentials, replace_private_file, \
+    format_exception, BaseCLI, \
     get_new_requests_session, urlparse, urljoin
 from deriva.core.utils import eprint
 
@@ -193,13 +199,247 @@ register_confidential_client(ClientSecretBasicClient())
 register_confidential_client(ClientSecretPostClient())
 
 
+def request_client_token(token_url, *, auth_method, resources=None, scope=None, requested_ttl_seconds=None,
+                         **method_kwargs):
+    """
+    Run the client_credentials grant against a Credenza token endpoint and return the token
+    response (access_token, token_type, expires_in) without storing it anywhere.
+
+    The client authenticates through the named ConfidentialClient (client_secret_basic,
+    client_secret_post, aws_presigned); method_kwargs carry its parameters (client_id,
+    client_secret, aws_region, ...). Raises HTTPError on an error response.
+    """
+    session = get_new_requests_session(token_url)
+    form = [("grant_type", CLIENT_CREDENTIALS_GRANT)]
+    for r in (resources or [DEFAULT_SERVICE_RESOURCE]):
+        form.append(("resource", r))
+    if scope:
+        form.append(("scope", scope))
+    if requested_ttl_seconds is not None:
+        form.append(("requested_ttl_seconds", str(int(requested_ttl_seconds))))
+    get_confidential_client(auth_method).prepare(session, form, **method_kwargs)
+    resp = session.post(token_url, data=form)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def revoke_client_token(revoke_url, token, *, auth_method, **method_kwargs):
+    """
+    POST /authn/revoke (RFC 7009) for a token issued to a confidential client, authenticating
+    as that client, as Credenza requires of confidential clients. Raises HTTPError on an error
+    response.
+    """
+    session = get_new_requests_session(revoke_url)
+    form = [("token", token)]
+    get_confidential_client(auth_method).prepare(session, form, **method_kwargs)
+    resp = session.post(revoke_url, data=form)
+    resp.raise_for_status()
+
+
+# A robot's entry in the client-credentials file (DEFAULT_CLIENT_CREDENTIALS_FILE,
+# {"version": 1, "hosts": {host: entry}}) selects CredenzaClientCredentialsAuth:
+# {"client_id", "auth_method", "client_secret" | "client_secret_file", "resource": [...],
+# optional "token_url"}. get_credential() returns it under this key, adding
+# "client_credentials_file", the file it came from, so an inline secret can be re-read after a
+# rotation. The same key names the entry in a robot setup bundle.
+CLIENT_CREDENTIALS_KEY = "client-credentials"
+# Keys of a host's credential file entry that hold a session token; writers of a token touch
+# only these, leaving any other keys in place.
+TOKEN_KEYS = ("bearer-token", "cookie", "auth_type")
+
+
+class CredenzaClientCredentialsAuth(AuthBase):
+    """
+    A requests authentication that keeps a long-running client (a robot daemon) authenticated
+    indefinitely, by minting its own short-lived tokens with the client_credentials grant.
+
+    - A token is minted on first use, and a replacement once RENEW_FRACTION of the token's
+      expires_in has passed, whether or not the token was used; the replaced token is then
+      revoked, so the client leaves at most one live session behind.
+    - The secret is re-read from the client-credentials file or the secret file, for every
+      mint and never kept, so a rotated secret takes effect at the next renewal without a restart.
+    - If a scheduled renewal fails (Credenza unreachable, or a just-rotated secret the server
+      has not loaded), the current token stays in use, the failure is logged as an error, and
+      the renewal is retried after RETRY_SECONDS (at most half the token's remaining life).
+    - On a 401 response, a new token is minted and the request resent once, when its body can
+      be replayed (not a streamed upload).
+    - A lock serializes renewal; tokens are kept in memory only.
+
+    A dead token is not always a 401: an ERMrest or Hatrac session proxy treats it as
+    anonymous, so renewing on schedule, not on error, is what keeps the client authenticated.
+    """
+
+    RENEW_FRACTION = 0.8
+    RETRY_SECONDS = 60.0
+
+    def __init__(self, host, entry, *, scheme="https"):
+        if not isinstance(entry, dict) or not entry.get("client_id"):
+            raise UsageException(f"The {CLIENT_CREDENTIALS_KEY} entry for '{host}' has no client_id.")
+        self.host = host
+        self.client_id = entry["client_id"]
+        self.auth_method = entry.get("auth_method", "client_secret_basic")
+        get_confidential_client(self.auth_method)  # unknown methods fail here, not at the first request
+        if self.auth_method.startswith("client_secret") \
+                and ("client_secret" in entry) == ("client_secret_file" in entry):
+            raise UsageException(f"The {CLIENT_CREDENTIALS_KEY} entry for '{host}' needs exactly one of "
+                                 f"client_secret and client_secret_file.")
+        self.client_secret = entry.get("client_secret")
+        self.client_secret_file = entry.get("client_secret_file")
+        self.client_credentials_file = entry.get("client_credentials_file")
+        self.resources = entry.get("resource") or [DEFAULT_SERVICE_RESOURCE]
+        self.method_kwargs = {k: entry[k] for k in ("aws_region", "aws_expires") if k in entry}
+        token_url = entry.get("token_url") or host_to_url(host, TOKEN_ENDPOINT_PATH, protocol=scheme)
+        if not token_url:
+            raise UsageException(f"No token endpoint for host '{host}'.")
+        self.token_url = token_url
+        base = token_url.rstrip("/")
+        base = base[:-len("/token")] if base.endswith("/token") else base
+        self.revoke_url = base + "/revoke"
+        self._lock = threading.Lock()
+        self._token = None
+        self._renew_at = 0.0
+        self._expires_at = 0.0
+        self._retry_at = 0.0
+
+    def _read_secret(self):
+        """The current secret: from the secret file, else re-read from the client-credentials
+        file (so a rotation is picked up), else the inline value given at construction."""
+        if self.client_secret_file:
+            with open(self.client_secret_file, "r", encoding="utf-8") as fh:
+                secret = fh.read().strip()
+            if not secret:
+                raise UsageException(f"The secret file {self.client_secret_file} is empty.")
+            return secret
+        if self.client_credentials_file:
+            try:
+                hosts = read_client_credentials(self.client_credentials_file)
+                entry = hosts.get(self.host, hosts.get(self.host.lower()))
+                if isinstance(entry, dict) and entry.get("client_id") == self.client_id \
+                        and entry.get("client_secret"):
+                    return entry["client_secret"]
+            except Exception as e:
+                logger.warning(f"Could not re-read {self.client_credentials_file}; using the secret read at "
+                               f"start: {format_exception(e)}")
+        return self.client_secret
+
+    def _auth_kwargs(self):
+        kwargs = dict(self.method_kwargs, client_id=self.client_id)
+        if self.auth_method.startswith("client_secret"):
+            kwargs["client_secret"] = self._read_secret()
+        return kwargs
+
+    def _mint(self):
+        body = request_client_token(self.token_url, auth_method=self.auth_method, resources=self.resources,
+                                    **self._auth_kwargs())
+        token = body.get("access_token")
+        if not token:
+            raise UsageException(f"The token response from {self.token_url} has no access_token.")
+        expires_in = float(body.get("expires_in") or 0)
+        now = time.monotonic()
+        replaced, self._token = self._token, token
+        self._expires_at = now + expires_in
+        self._renew_at = now + self.RENEW_FRACTION * expires_in
+        self._retry_at = 0.0
+        logger.debug(f"Minted a token for client '{self.client_id}' at {self.token_url}; renewing in "
+                     f"{self.RENEW_FRACTION * expires_in:.0f} s")
+        if replaced and replaced != token:
+            try:
+                revoke_client_token(self.revoke_url, replaced, auth_method=self.auth_method, **self._auth_kwargs())
+            except Exception as e:
+                logger.warning(f"Could not revoke the replaced token of client '{self.client_id}': "
+                               f"{format_exception(e)}")
+        return token
+
+    def token(self, *, force=False, stale=None):
+        """
+        The token to send, minting or renewing as due. force mints a new one now (a 401 for the
+        token given as stale, unless another thread has already replaced it).
+        """
+        with self._lock:
+            now = time.monotonic()
+            if force and stale is not None and self._token != stale:
+                return self._token  # already replaced
+            # due at the renewal point unless a failed renewal is waiting to retry; always due
+            # once the token has expired, since a dead token is no use while waiting
+            due = (self._token is None or force or now >= self._expires_at
+                   or (now >= self._renew_at and now >= self._retry_at))
+            if not due:
+                return self._token
+            try:
+                return self._mint()
+            except Exception as e:
+                if self._token is None or now >= self._expires_at:
+                    raise
+                remaining = self._expires_at - now
+                self._retry_at = now + min(self.RETRY_SECONDS, remaining / 2)
+                logger.error(f"Renewing the token of client '{self.client_id}' failed; keeping the current one "
+                             f"({remaining:.0f} s left) and retrying in {self._retry_at - now:.0f} s: "
+                             f"{format_exception(e)}")
+                return self._token
+
+    def __call__(self, request):
+        token = self.token()
+        request.headers["Authorization"] = f"Bearer {token}"
+        request.register_hook("response", self._retry_on_401)
+        return request
+
+    def _retry_on_401(self, response, **kwargs):
+        request = response.request
+        if response.status_code != 401 or getattr(request, "_credenza_retried", False):
+            return response
+        sent = request.headers.get("Authorization", "")
+        stale = sent[len("Bearer "):] if sent.startswith("Bearer ") else None
+        token = self.token(force=True, stale=stale)
+        if request.body is not None and not isinstance(request.body, (bytes, str)):
+            # a streamed body cannot be sent again; the next request gets the new token
+            return response
+        retry = request.copy()
+        retry.headers["Authorization"] = f"Bearer {token}"
+        retry._credenza_retried = True
+        response.content  # read and release the connection
+        response.close()
+        new_response = response.connection.send(retry, **kwargs)
+        new_response.history.append(response)
+        new_response.request = retry
+        return new_response
+
+
+def write_private_file(path, text):
+    """Atomically write a file holding a secret, with mode 0600 from the start."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    replace_private_file(path, text)
+
+
+ROBOT_BUNDLE_VERSION = 1
+
+
+def read_robot_bundle(path):
+    """Read and validate a setup bundle written by credenza-manage robot add --export (or
+    client rotate-secret --export): {"version": 1, "hostname", "token_url", "client-credentials"}."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            bundle = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise UsageException(f"Cannot read the robot bundle {path}: {format_exception(e)}")
+    if not isinstance(bundle, dict) or bundle.get("version") != ROBOT_BUNDLE_VERSION:
+        raise UsageException(f"{path} is not a version {ROBOT_BUNDLE_VERSION} robot bundle.")
+    entry = bundle.get(CLIENT_CREDENTIALS_KEY)
+    if not bundle.get("hostname") or not isinstance(entry, dict) or not entry.get("client_id") \
+            or not entry.get("client_secret"):
+        raise UsageException(f"The robot bundle {path} lacks a hostname or a {CLIENT_CREDENTIALS_KEY} entry "
+                             f"with client_id and client_secret.")
+    return bundle
+
+
 class CredenzaAuthUtil:
     """
     Reusable programmatic API for Credenza auth utilities (no argparse coupling).
     """
 
-    def __init__(self, credential_file = None):
+    def __init__(self, credential_file = None, client_credentials_file = None):
         self.credential_file = credential_file or DEFAULT_CREDENTIAL_FILE
+        self.client_credentials_file = client_credentials_file or DEFAULT_CLIENT_CREDENTIALS_FILE
         self.credentials = None  # loaded lazily
 
 
@@ -233,12 +473,50 @@ class CredenzaAuthUtil:
 
 
     def save_credential(self, host, credential=None, auth_type="user"):
-        self.ensure_credentials()
-        if credential is not None:
-            self.credentials[host] = {"bearer-token": credential, "auth_type": auth_type}
-        else:
-            self.credentials.pop(host, None)
-        write_credential(self.credential_file, self.credentials)
+        """
+        Store a session token for host, or with credential None remove it. The credential file is
+        re-read and rewritten under one lock (update_credential), so a concurrent writer's change
+        to another host is not lost. Only the token keys (TOKEN_KEYS) of the host's entry change;
+        the host's entry is removed only when nothing else is left in it.
+        """
+        def update(credentials):
+            entry = credentials.get(host)
+            entry = dict(entry) if isinstance(entry, dict) else {}
+            for key in TOKEN_KEYS:
+                entry.pop(key, None)
+            if credential is not None:
+                entry["bearer-token"] = credential
+                entry["auth_type"] = auth_type
+            if entry:
+                credentials[host] = entry
+            else:
+                credentials.pop(host, None)
+        self.credentials = update_credential(update, self.credential_file)
+
+
+    def install_robot(self, bundle_path, *, host=None, secret_out=None):
+        """
+        Install a robot setup bundle (credenza-manage robot add --export): put its entry in the
+        client-credentials file under the bundle's host, with the secret inline or, with
+        secret_out, in that file (mode 0600) named by the entry; then delete the bundle. Other
+        hosts are kept, and the credential file of tokens and the bdbag keychain are not
+        touched. Returns the host.
+        """
+        bundle = read_robot_bundle(bundle_path)
+        bundle_host = bundle["hostname"]
+        if host and host.lower() != bundle_host.lower():
+            raise UsageException(f"The bundle is for host '{bundle_host}', not '{host}'.")
+        read_client_credentials(self.client_credentials_file)  # refuse a file of another version first
+        entry = dict(bundle[CLIENT_CREDENTIALS_KEY])
+        if secret_out:
+            write_private_file(secret_out, entry.pop("client_secret") + "\n")
+            entry["client_secret_file"] = os.path.realpath(secret_out)
+
+        def update(hosts):
+            hosts[bundle_host] = entry
+        update_client_credentials(update, self.client_credentials_file)
+        os.unlink(bundle_path)
+        return bundle_host
 
 
     def show_token(self, host: str):
@@ -323,30 +601,15 @@ class CredenzaAuthUtil:
                      bdbag_keychain_file = None,
                      **method_kwargs):
         """
-        Issue a service/M2M token via /authn/token.
-
+        Issue a service/M2M token via /authn/token, and store it for host (and, unless told
+        not to, in the bdbag keychain).
         """
-        base = host_to_url(host, TOKEN_ENDPOINT_PATH)
-        session = get_new_requests_session(base)
-
-        # Common body
-        form = [("grant_type", CLIENT_CREDENTIALS_GRANT)]
-        # Default to umbrella resource if caller omitted resources
-        resources = resources or [DEFAULT_SERVICE_RESOURCE]
-        for r in resources:
-            form.append(("resource", r))
-        if scope:
-            form.append(("scope", scope))
-        if requested_ttl_seconds is not None:
-            form.append(("requested_ttl_seconds", str(int(requested_ttl_seconds))))
-
-        # Delegate method-specific preparation
-        adapter = get_confidential_client(auth_method)
-        adapter.prepare(session, form, **method_kwargs)
-
-        resp = session.post(base, data=form)
-        resp.raise_for_status()
-        body = resp.json()
+        body = request_client_token(host_to_url(host, TOKEN_ENDPOINT_PATH),
+                                    auth_method=auth_method,
+                                    resources=resources,
+                                    scope=scope,
+                                    requested_ttl_seconds=requested_ttl_seconds,
+                                    **method_kwargs)
 
         token = body.get("access_token")
         if token:
@@ -377,6 +640,7 @@ class CredenzaAuthUtilCLI(BaseCLI):
         self.put_session_init()
         self.show_token_init()
         self.service_login_init()
+        self.install_robot_init()
 
 
     def login_init(self):
@@ -471,12 +735,35 @@ class CredenzaAuthUtilCLI(BaseCLI):
         parser.set_defaults(func=self.service_login)
 
 
+    def install_robot_init(self):
+        parser = self.subparsers.add_parser(
+            "install-robot",
+            help="Install a robot setup bundle (from credenza-manage robot add --export) into the "
+                 "client-credentials file, then delete the bundle. --host must match the bundle's host.")
+        parser.add_argument("bundle", metavar="<bundle>", help="Path to the bundle file.")
+        parser.add_argument("--secret-out", metavar="<file>",
+                            help="Keep the robot's secret in this file (mode 0600), named by the robot's "
+                                 "entry, instead of inline.")
+        parser.add_argument("--client-credentials-file", metavar="<file>",
+                            help=f"Non-default path to the client-credentials file "
+                                 f"(default: {DEFAULT_CLIENT_CREDENTIALS_FILE}).")
+        parser.set_defaults(func=self.install_robot)
+
+
+    def install_robot(self, args):
+        host = self.api.install_robot(args.bundle, host=args.host, secret_out=args.secret_out)
+        where = f"the secret in {args.secret_out}" if args.secret_out else "the secret inline"
+        return (f"Installed the robot's entry for host '{host}' in "
+                f"{self.api.client_credentials_file}, with {where}; deleted {args.bundle}.")
+
+
     @property
     def api(self):
         if self._api is None:
             credential_file = (
                 self.args.credential_file) if hasattr(self.args, "credential_file") else DEFAULT_CREDENTIAL_FILE
-            self._api = CredenzaAuthUtil(credential_file=credential_file)
+            self._api = CredenzaAuthUtil(credential_file=credential_file,
+                                         client_credentials_file=getattr(self.args, "client_credentials_file", None))
         return self._api
 
 
@@ -520,7 +807,12 @@ class CredenzaAuthUtilCLI(BaseCLI):
 
         # The token this login replaces. Its session is revoked once the new login succeeds, so it is
         # not left running (and, with automatic refresh, refreshing) after its credential is gone.
+        # A service token (service-login) was issued to another client, which alone may revoke it
+        # (RFC 7009); revoking it as deriva-py would be refused, so it is left to expire instead.
         previous_token = self.show_token(args)
+        previous_entry = self.api.load_credential(args.host)
+        if isinstance(previous_entry, dict) and previous_entry.get("auth_type") == "service":
+            previous_token = None
 
         url = host_to_url(args.host, "/authn/device_authorization")
         session = get_new_requests_session(url)
@@ -593,9 +885,9 @@ class CredenzaAuthUtilCLI(BaseCLI):
 
     def logout(self, args):
         credential = self.api.load_credential(args.host)
-        if not credential:
+        token = credential.get("bearer-token") if credential else None
+        if not token:
             return "Credential not found. Not logged in."
-        token = credential.get("bearer-token")
         self.api.revoke_token(args.host, token)
 
         self.api.save_credential(args.host, None)

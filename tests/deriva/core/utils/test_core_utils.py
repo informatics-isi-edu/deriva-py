@@ -2,11 +2,14 @@
 import datetime
 import unittest
 
+import requests
+
 from deriva.core import \
     topo_ranked, topo_sorted, \
     crockford_b32encode, crockford_b32decode, \
     int_to_uintX, uintX_to_int, \
-    datetime_to_epoch_microseconds, epoch_microseconds_to_datetime
+    datetime_to_epoch_microseconds, epoch_microseconds_to_datetime, \
+    format_exception
 
 def _myiter(s):
     for v in s:
@@ -263,6 +266,29 @@ class TimestampCodingTests (unittest.TestCase):
     def test_usecs_to_datetime(self):
         for dt, usecs in self._basic_equivalents:
             self.assertEqual(dt, epoch_microseconds_to_datetime(usecs), f"{dt=} {usecs=}")
+
+
+class FormatExceptionTests(unittest.TestCase):
+
+    def test_http_error_without_response(self):
+        # raising an HTTPError without a response must not fail in the caller's error path
+        self.assertEqual(format_exception(requests.HTTPError("503")), "[HTTPError] 503")
+
+    def test_http_error_with_response(self):
+        resp = requests.Response()
+        resp.status_code = 401
+        resp._content = b"unauthorized\nclient"
+        self.assertEqual(format_exception(requests.HTTPError("401", response=resp)),
+                         "[HTTPError] 401 - Server responded: unauthorized: client")
+
+    def test_http_error_with_empty_response(self):
+        resp = requests.Response()
+        resp._content = b""
+        self.assertEqual(format_exception(requests.HTTPError("500", response=resp)), "[HTTPError] 500")
+
+    def test_other_exceptions(self):
+        self.assertEqual(format_exception(ValueError("bad")), "[ValueError] bad")
+        self.assertEqual(format_exception("not an exception"), "not an exception")
 
 
 if __name__ == '__main__':
