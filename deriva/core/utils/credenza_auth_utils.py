@@ -261,6 +261,10 @@ class CredenzaClientCredentialsAuth(AuthBase):
     - If a scheduled renewal fails (Credenza unreachable, or a just-rotated secret the server
       has not loaded), the current token stays in use, the failure is logged as an error, and
       the renewal is retried after RETRY_SECONDS (at most half the token's remaining life).
+    - With no usable token (none yet, or expired), a failed attempt is retried no sooner than
+      RETRY_SECONDS later; requests in between fail at once with the same error, without
+      contacting Credenza, so a busy client whose access is gone (a disabled client) does not
+      send one failing token request per request.
     - On a 401 response, a new token is minted and the request resent once, when its body can
       be replayed (not a streamed upload).
     - A lock serializes renewal; tokens are kept in memory only.
@@ -300,6 +304,7 @@ class CredenzaClientCredentialsAuth(AuthBase):
         self._renew_at = 0.0
         self._expires_at = 0.0
         self._retry_at = 0.0
+        self._last_error = None
 
     def _read_secret(self):
         """The current secret: from the secret file, else re-read from the client-credentials
@@ -340,6 +345,7 @@ class CredenzaClientCredentialsAuth(AuthBase):
         self._expires_at = now + expires_in
         self._renew_at = now + self.RENEW_FRACTION * expires_in
         self._retry_at = 0.0
+        self._last_error = None
         logger.debug(f"Minted a token for client '{self.client_id}' at {self.token_url}; renewing in "
                      f"{self.RENEW_FRACTION * expires_in:.0f} s")
         if replaced and replaced != token:
@@ -359,16 +365,23 @@ class CredenzaClientCredentialsAuth(AuthBase):
             now = time.monotonic()
             if force and stale is not None and self._token != stale:
                 return self._token  # already replaced
+            usable = self._token is not None and now < self._expires_at
+            if not usable and self._last_error is not None and now < self._retry_at:
+                # the last attempt failed and its retry is not due: fail without contacting Credenza
+                raise self._last_error.with_traceback(None)
             # due at the renewal point unless a failed renewal is waiting to retry; always due
-            # once the token has expired, since a dead token is no use while waiting
-            due = (self._token is None or force or now >= self._expires_at
-                   or (now >= self._renew_at and now >= self._retry_at))
+            # without a usable token
+            due = not usable or force or (now >= self._renew_at and now >= self._retry_at)
             if not due:
                 return self._token
             try:
                 return self._mint()
             except Exception as e:
-                if self._token is None or now >= self._expires_at:
+                if not usable:
+                    self._last_error = e
+                    self._retry_at = now + self.RETRY_SECONDS
+                    logger.error(f"Getting a token for client '{self.client_id}' failed; requests fail until "
+                                 f"the next attempt in {self.RETRY_SECONDS:.0f} s: {format_exception(e)}")
                     raise
                 remaining = self._expires_at - now
                 self._retry_at = now + min(self.RETRY_SECONDS, remaining / 2)

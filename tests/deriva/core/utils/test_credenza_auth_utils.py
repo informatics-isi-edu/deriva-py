@@ -272,6 +272,41 @@ class RenewingCredentialTests(unittest.TestCase):
         with self.assertRaises(HTTPError):
             self._auth().token()
 
+    def test_without_a_usable_token_failures_back_off(self):
+        """A disabled client's token expires: requests then fail at once, and the token
+        endpoint is tried again only every RETRY_SECONDS, not on every request."""
+        auth = self._auth()
+        auth.token()
+        self.mint.side_effect = HTTPError("401 unauthorized_client")
+        self.clock.now += 1001  # expired; renewals failed meanwhile
+        with self.assertLogs(cau.logger, level="ERROR"):
+            with self.assertRaises(HTTPError):
+                auth.token()
+        calls = self.mint.call_count
+        for _ in range(5):
+            self.clock.now += 10  # 50 s in all: no new attempt yet
+            with self.assertRaises(HTTPError):
+                auth.token()
+        self.assertEqual(self.mint.call_count, calls)
+        self.clock.now += 10  # 60 s: the next attempt is due
+        with self.assertRaises(HTTPError):
+            auth.token()
+        self.assertEqual(self.mint.call_count, calls + 1)
+        self.mint.side_effect = lambda url, **k: {"access_token": "tok-back", "expires_in": 1000}
+        self.clock.now += 60
+        self.assertEqual(auth.token(), "tok-back")
+        self.assertEqual(auth.token(), "tok-back")  # back to the normal schedule
+
+    def test_first_mint_failure_backs_off_too(self):
+        self.mint.side_effect = ConnectionError("Credenza unreachable")
+        auth = self._auth()
+        with self.assertLogs(cau.logger, level="ERROR"):
+            with self.assertRaises(ConnectionError):
+                auth.token()
+        with self.assertRaises(ConnectionError):
+            auth.token()
+        self.assertEqual(self.mint.call_count, 1)
+
     def test_forced_mint_skipped_when_already_replaced(self):
         auth = self._auth()
         auth.token()
