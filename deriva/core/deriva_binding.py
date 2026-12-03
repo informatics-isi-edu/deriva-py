@@ -161,6 +161,9 @@ class DerivaBinding (object):
         self._close_session()
         self._session = get_new_requests_session(self._server_uri + '/',
                                                  session_config if session_config else self.session_config)
+        # a renewing credential (set_credentials) belongs to the binding, not to one session
+        if getattr(self, '_auth', None) is not None:
+            self._session.auth = self._auth
 
     def _pre_get(self, path, headers):
         self.check_path(path)
@@ -213,10 +216,20 @@ class DerivaBinding (object):
         return r
 
     def set_credentials(self, credentials, server):
+        """Install credentials on this binding's session, in order of precedence:
+        a robot's 'client-credentials' entry (a renewing credential that mints and renews its own
+        tokens, see credenza_auth_utils.CredenzaClientCredentialsAuth), a 'bearer-token', a
+        'cookie', or a username and password."""
         if not credentials:
             return
         assert self._session is not None
-        if 'bearer-token' in credentials:
+        if 'client-credentials' in credentials:
+            # imported here: credenza_auth_utils imports deriva.core, which imports this module
+            from .utils.credenza_auth_utils import CredenzaClientCredentialsAuth
+            scheme = self._base_server_uri.split('://', 1)[0]
+            self._auth = CredenzaClientCredentialsAuth(server, credentials['client-credentials'], scheme=scheme)
+            self._session.auth = self._auth
+        elif 'bearer-token' in credentials:
             self._session.headers.update({'Authorization': 'Bearer {token}'.format(token=credentials['bearer-token'])})
         elif 'cookie' in credentials:
             cname, cval = credentials['cookie'].split('=', 1)
@@ -347,6 +360,21 @@ class DerivaBinding (object):
         url, headers = self._pre_mutate(path, headers, guard_response)
         r = self._session.delete(url, headers=headers)
         return self._raise_for_status_412(r)
+
+    def close(self):
+        """Release what this binding holds on the server: revoke the token of a renewing
+        credential (a robot's 'client-credentials', see set_credentials), so no session is left
+        behind, and close the HTTP session's connections.
+
+        Safe with any credentials and safe to call more than once. A bearer token, cookie or
+        password login is never revoked or changed: it belongs to the login that made it, which
+        other tools share, not to this binding. The binding stays usable: a later request
+        reconnects and, for a robot, mints a new token."""
+        auth = getattr(self, '_auth', None)
+        if auth is not None:
+            auth.revoke()
+        if self._session is not None:
+            self._session.close()
 
     def _close_session(self):
         if self._session is not None:

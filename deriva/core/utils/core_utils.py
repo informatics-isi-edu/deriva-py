@@ -5,6 +5,8 @@ import shutil
 import errno
 import json
 import math
+import time
+import tempfile
 import datetime
 import platform
 import logging
@@ -46,6 +48,8 @@ DEFAULT_MAX_REQUEST_SIZE = Megabyte * 100
 DEFAULT_HEADERS = {}
 DEFAULT_CONFIG_PATH = os.path.join(os.path.expanduser('~'), '.deriva')
 DEFAULT_CREDENTIAL_FILE = os.path.join(DEFAULT_CONFIG_PATH, 'credential.json')
+DEFAULT_CLIENT_CREDENTIALS_FILE = os.path.join(DEFAULT_CONFIG_PATH, 'client-credentials.json')
+CLIENT_CREDENTIALS_FILE_VERSION = 1
 DEFAULT_GLOBUS_CREDENTIAL_FILE = os.path.join(DEFAULT_CONFIG_PATH, 'globus-credential.json')
 DEFAULT_CONFIG_FILE = os.path.join(DEFAULT_CONFIG_PATH, 'config.json')
 DEFAULT_COOKIE_JAR_FILE = os.path.join(DEFAULT_CONFIG_PATH, 'cookies.txt')
@@ -305,6 +309,125 @@ def write_credential(credential_file=DEFAULT_CREDENTIAL_FILE, credential=DEFAULT
         cf.write(credential_data)
         cf.flush()
         os.fsync(cf.fileno())
+
+
+def _lock_waiting(file_path, mode, timeout):
+    """An exclusive portalocker lock that waits up to timeout seconds for another holder."""
+    return portalocker.Lock(file_path, mode=mode, timeout=timeout, check_interval=0.1, fail_when_locked=False,
+                            flags=portalocker.LOCK_EX | portalocker.LOCK_NB)
+
+
+def update_credential(update, credential_file=DEFAULT_CREDENTIAL_FILE, timeout=60):
+    """
+    Read-modify-write the credential file under one exclusive lock, so that two writers (a
+    login and a service-login for different hosts, say) cannot lose each other's change.
+
+    update(credential) changes the parsed credential dict in place, or raises to leave the file
+    as it was. The lock is on the credential file itself and the file is rewritten in place, as
+    write_credential() and every earlier deriva-py do, so they all exclude each other. Returns
+    the credential as written.
+    """
+    credential_file = credential_file or DEFAULT_CREDENTIAL_FILE
+    make_dirs(os.path.dirname(credential_file), mode=0o750)
+    if not os.path.exists(credential_file):
+        try:
+            os.close(os.open(credential_file, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
+    with _lock_waiting(credential_file, 'r+', timeout) as cf:
+        text = cf.read()
+        credential = json.loads(text, object_pairs_hook=OrderedDict) if text.strip() else OrderedDict()
+        update(credential)
+        cf.seek(0)
+        cf.truncate()
+        cf.write(json.dumps(credential, ensure_ascii=False, indent=2))
+        cf.flush()
+        os.fsync(cf.fileno())
+    os.chmod(credential_file, 0o600)
+    return credential
+
+
+def read_client_credentials(client_credentials_file=DEFAULT_CLIENT_CREDENTIALS_FILE):
+    """
+    The hosts of a client-credentials file, {"version": 1, "hosts": {host: entry}}: the
+    configuration of robots that mint and renew their own tokens (see
+    credenza_auth_utils.CredenzaClientCredentialsAuth). It is kept apart from the tokens in the
+    credential file, which older tools rewrite whole. A missing file has no hosts; a file of
+    another version raises ValueError rather than being misread.
+    """
+    client_credentials_file = client_credentials_file or DEFAULT_CLIENT_CREDENTIALS_FILE
+    try:
+        with open(client_credentials_file, encoding='utf-8') as cf:
+            text = cf.read()
+    except FileNotFoundError:
+        return OrderedDict()
+    doc = json.loads(text, object_pairs_hook=OrderedDict) if text.strip() else {}
+    return _client_credentials_hosts(doc, client_credentials_file)
+
+
+def _client_credentials_hosts(doc, client_credentials_file):
+    if isinstance(doc, dict) and not doc:
+        return OrderedDict()
+    if not isinstance(doc, dict) or doc.get("version") != CLIENT_CREDENTIALS_FILE_VERSION:
+        version = doc.get("version") if isinstance(doc, dict) else None
+        raise ValueError("The client-credentials file %s has version %r; this deriva-py reads version %d." %
+                         (client_credentials_file, version, CLIENT_CREDENTIALS_FILE_VERSION))
+    if not isinstance(doc.get("hosts"), dict):
+        raise ValueError("The client-credentials file %s has no hosts object." % client_credentials_file)
+    return doc["hosts"]
+
+
+def update_client_credentials(update, client_credentials_file=DEFAULT_CLIENT_CREDENTIALS_FILE, timeout=60):
+    """
+    Read-modify-write a client-credentials file: update(hosts) changes the hosts dict in place.
+
+    Writers hold an exclusive lock on the sidecar <file>.lock for the whole read-modify-write
+    (credenza-manage takes the same lock: portalocker's POSIX lock is fcntl.flock), and replace
+    the file atomically with a mode 0600 copy, so a reader never sees it half written and a
+    crash cannot truncate a robot's secret. Keys this code does not know are kept.
+    """
+    path = os.path.realpath(client_credentials_file or DEFAULT_CLIENT_CREDENTIALS_FILE)
+    directory = os.path.dirname(path)
+    make_dirs(directory, mode=0o700)
+    with _lock_waiting(path + '.lock', 'a', timeout):
+        try:
+            with open(path, encoding='utf-8') as cf:
+                text = cf.read()
+        except FileNotFoundError:
+            text = ""
+        doc = json.loads(text, object_pairs_hook=OrderedDict) if text.strip() else OrderedDict()
+        hosts = _client_credentials_hosts(doc, path)
+        if not doc:
+            doc = OrderedDict([("version", CLIENT_CREDENTIALS_FILE_VERSION), ("hosts", hosts)])
+        update(hosts)
+        replace_private_file(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+
+
+def replace_private_file(path, text, attempts=20):
+    """
+    Atomically replace a file holding secrets with text, mode 0600 from the start. On Windows a
+    replace fails while another process has the file open (a reader), so it is retried briefly.
+    """
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if platform.system() != "Windows" or attempt == attempts - 1:
+                    raise
+                time.sleep(0.05)
+        tmp = None
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def read_credential(credential_file=DEFAULT_CREDENTIAL_FILE, create_default=False, default=DEFAULT_CREDENTIAL):
