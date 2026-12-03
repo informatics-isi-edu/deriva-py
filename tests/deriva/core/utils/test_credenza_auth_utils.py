@@ -330,6 +330,33 @@ class RenewingCredentialTests(unittest.TestCase):
         self.assertEqual(set(results), {"tok1"})
         self.assertEqual(len(self.minted), 1)
 
+    def test_revoke_revokes_and_forgets_the_current_token(self):
+        auth = self._auth()
+        auth.token()
+        self.assertTrue(auth.revoke())
+        self.assertEqual(len(self.revoked), 1)
+        url, token, kwargs = self.revoked[0]
+        self.assertEqual((url, token), ("https://example.org/authn/revoke", "tok1"))
+        self.assertEqual(kwargs["client_secret"], ROBOT_SECRET)  # authenticated as the robot
+        self.assertEqual(auth.token(), "tok2")  # still usable: the next request mints
+        self.assertEqual(len(self.revoked), 1)  # the revoked token is not revoked again
+
+    def test_revoke_without_a_token_does_nothing(self):
+        auth = self._auth()
+        self.assertFalse(auth.revoke())
+        auth.token()
+        auth.revoke()
+        self.assertFalse(auth.revoke())  # a second call
+        self.assertEqual(len(self.revoked), 1)
+
+    def test_revoke_failure_is_logged_and_the_token_still_forgotten(self):
+        auth = self._auth()
+        auth.token()
+        cau.revoke_client_token.side_effect = ConnectionError("Credenza unreachable")
+        with self.assertLogs(cau.logger, level="WARNING"):
+            self.assertFalse(auth.revoke())
+        self.assertEqual(auth.token(), "tok2")
+
     def test_entry_validation(self):
         for entry in ({"auth_method": "client_secret_basic", "client_secret": "s"},
                       _robot_entry(client_secret_file="/x"),
@@ -454,6 +481,37 @@ class RenewingCredentialEndToEndTests(unittest.TestCase):
         with self.assertRaises(HTTPError):
             binding.post("/resource", data=io.BytesIO(b"stream"))
         self.assertEqual(binding.get("/resource").json()["token"], "tok2")  # the next request recovers
+
+    def test_close_revokes_the_robot_token(self):
+        binding = self._binding()
+        binding.get("/resource")
+        binding.close()
+        self.assertEqual([t for t, _ in self.state["revoked"]], ["tok1"])
+        self.assertTrue(self.state["revoked"][0][1].startswith("Basic "))  # authenticated as the robot
+        binding.close()  # a second call revokes nothing
+        self.assertEqual(len(self.state["revoked"]), 1)
+        self.assertEqual(binding.get("/resource").json()["token"], "tok2")  # still usable
+
+    def test_close_leaves_a_person_login_alone(self):
+        """close() on a binding with an ordinary bearer token sends nothing to the server and
+        leaves the token in place."""
+        from deriva.core import get_credential, DerivaBinding
+        creds = get_credential(self.host, credential_file=self.cred, globus_credential_file=None,
+                               client_credentials_file=None)
+        binding = DerivaBinding("http", self.host, credentials=creds)
+        self.assertEqual(binding.get("/resource").json()["token"], "ignored-static-token")
+        binding.close()
+        binding.close()
+        self.assertEqual(self.state["revoked"], [])
+        self.assertEqual(self.state["issued"], [])
+        self.assertEqual(binding._session.headers["Authorization"], "Bearer ignored-static-token")
+        self.assertEqual(binding.get("/resource").json()["token"], "ignored-static-token")
+
+    def test_close_without_credentials(self):
+        from deriva.core import DerivaBinding
+        binding = DerivaBinding("http", self.host, credentials=None)
+        binding.close()
+        self.assertEqual(self.state["revoked"], [])
 
 
 class CredentialFileTests(unittest.TestCase):

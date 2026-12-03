@@ -390,6 +390,26 @@ class CredenzaClientCredentialsAuth(AuthBase):
                              f"{format_exception(e)}")
                 return self._token
 
+    def revoke(self):
+        """
+        Revoke the current token, if any, and forget it, so the client leaves no live session
+        behind (a clean shutdown, or the end of a short script). A later request mints a new
+        token. A failure is logged, not raised: the token expires on its own, and this usually
+        runs while shutting down. Returns True if a token was revoked.
+        """
+        with self._lock:
+            token, self._token = self._token, None
+            self._expires_at = self._renew_at = 0.0
+            if token is None:
+                return False
+            try:
+                revoke_client_token(self.revoke_url, token, auth_method=self.auth_method, **self._auth_kwargs())
+            except Exception as e:
+                logger.warning(f"Could not revoke the token of client '{self.client_id}': {format_exception(e)}")
+                return False
+            logger.debug(f"Revoked the token of client '{self.client_id}' at {self.revoke_url}")
+            return True
+
     def __call__(self, request):
         token = self.token()
         request.headers["Authorization"] = f"Bearer {token}"

@@ -361,6 +361,21 @@ class DerivaBinding (object):
         r = self._session.delete(url, headers=headers)
         return self._raise_for_status_412(r)
 
+    def close(self):
+        """Release what this binding holds on the server: revoke the token of a renewing
+        credential (a robot's 'client-credentials', see set_credentials), so no session is left
+        behind, and close the HTTP session's connections.
+
+        Safe with any credentials and safe to call more than once. A bearer token, cookie or
+        password login is never revoked or changed: it belongs to the login that made it, which
+        other tools share, not to this binding. The binding stays usable: a later request
+        reconnects and, for a robot, mints a new token."""
+        auth = getattr(self, '_auth', None)
+        if auth is not None:
+            auth.revoke()
+        if self._session is not None:
+            self._session.close()
+
     def _close_session(self):
         if self._session is not None:
             self._session.close()
