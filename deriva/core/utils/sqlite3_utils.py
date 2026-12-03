@@ -23,7 +23,15 @@ class SqlConstraint (enum.IntFlag):
     UNIQUE = enum.auto()
     PRIMARYKEY = enum.auto()
 
-class SqlType (enum.StrEnum):
+class StrEnum(str, enum.Enum):
+    def __str__(self) -> str:
+            return str(self.value)
+
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values):
+        return name.lower()
+
+class SqlType (StrEnum):
     INT = enum.auto()
     REAL = enum.auto()
     TEXT = enum.auto()
