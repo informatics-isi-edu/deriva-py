@@ -633,6 +633,7 @@ class _HatracTableObserver (AbstractObserver):
     
     """
     sort_cnames = ["modified_at", "id"]
+    sort_cname_sqlite_types = {"modified_at": "DATETIME", "id": "TEXT"}
     sort_pos0 = ["-infinity", 0]
     hatrac_api = None
 

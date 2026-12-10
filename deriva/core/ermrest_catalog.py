@@ -1507,6 +1507,7 @@ class ErmrestTableObserver (AbstractObserver):
     """
 
     sort_cnames = ["RMT", "RID"]
+    sort_cname_sqlite_types = {"RMT": "DATETIME", "RID": "TEXT"}
     sort_pos0 = ["-infinity", ""]
 
     @classmethod
@@ -1587,6 +1588,6 @@ class ErmrestTableObserver (AbstractObserver):
         url_tname = urlquote(self.ermrest_table.name)
         url_last_rid = urlquote(str(last_rid))
         url_last_rmt = urlquote(str(last_rmt))
-        r = self.catalog.get(f"/entity/{url_sname}:{url_tname}/RMT::gt::{url_last_rmt}/RID::gt::{url_last_rid}@sort(RMT,RID)?limit={self.pagesize}")
+        r = self.catalog.get(f"/entity/{url_sname}:{url_tname}@sort(RMT,RID)@after({url_last_rmt},{url_last_rid})?limit={self.pagesize}")
         rows = r.json()
         return rows

@@ -442,6 +442,7 @@ class AbstractObserver:
     ]
     table_constraints = ""
     sort_cnames = None
+    sort_cname_sqlite_types = {}
     sort_pos0 = None
     pagesize = 1000
 
@@ -523,9 +524,19 @@ CREATE TABLE IF NOT EXISTS {sql_identifier(tname)} (
         """Get and return last_id, last_modified_at position.
         """
         pos = self.sort_pos0
-
         cols = ", ".join([ sql_identifier(cname) for cname in self.sort_cnames ])
-        sort = ", ".join([ f"{sql_identifier(cname)} DESC" for cname in self.sort_cnames ])
+
+        def sortfield(cname):
+            field = sql_identifier(cname)
+            typ = self.sort_cname_sqlite_types.get(cname)
+            if typ is None:
+                return field
+            elif typ == 'DATETIME':
+                return f'DATETIME({field})'
+            else:
+                return f'CAST({field} AS {typ})'
+        
+        sort = ", ".join([ f"{sortfield(cname)} DESC" for cname in self.sort_cnames ])
         for tname in [self.tname, self.tname_inbound]:
             query =  f"SELECT {cols} FROM {tname} ORDER BY {sort} LIMIT 1"
             cur.execute(query)
