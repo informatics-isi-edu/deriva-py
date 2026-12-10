@@ -1507,8 +1507,9 @@ class ErmrestTableObserver (AbstractObserver):
     """
 
     sort_cnames = ["RMT", "RID"]
-    sort_cname_sqlite_types = {"RMT": "DATETIME", "RID": "TEXT"}
     sort_pos0 = ["-infinity", ""]
+    sort_adapters = [ str, str ] # observer -> JSON-safe
+    sort_converters = [ str, str ] # JSON-safe -> observer
 
     @classmethod
     def type_sqltype(cls, typ):

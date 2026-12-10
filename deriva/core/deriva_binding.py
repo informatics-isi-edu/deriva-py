@@ -408,12 +408,14 @@ class AbstractObserver:
 
     Theory of operation:
 
-    1. Two sqlite3 tables will be provisioned. One is the observer's
-       replica of remote tabular state. The other is a temporary
-       "inbound" buffer, holding recently retrieved pages.
+    1. Two sqlite3 tables will be provisioned for each observer. One
+       is the observer's replica of remote tabular state. The other is
+       a temporary "inbound" buffer, holding recently retrieved pages.
 
     2. There is a logical time cursor representing the most recent
-       changes the observer has observed.
+       changes the observer has observed. An additional table is
+       provisioned for cursor state, shared among all observers and
+       keyed by each observer's replica table name.
 
     3. The fetch operation retrieves all available records which have
        been more recently changes since the last observation. These
@@ -442,9 +444,11 @@ class AbstractObserver:
     ]
     table_constraints = ""
     sort_cnames = None
-    sort_cname_sqlite_types = {}
     sort_pos0 = None
+    sort_adapters = None # from observer's type -> JSON-safe type
+    sort_converters = None # from JSON-safe type -> source type
     pagesize = 1000
+    cursor_table_name = 'deriva_observer_positions'
 
     def __init__(self, base_tname):
         """Initialize a polling observer.
@@ -473,6 +477,7 @@ class AbstractObserver:
         """
         with conn:
             cur = conn.cursor()
+            cur.execute(self._cursor_table_ddl())
             cur.execute(self._table_ddl(self.tname, True))
             cur.execute(self._table_ddl(self.tname_inbound, False))
 
@@ -495,6 +500,17 @@ class AbstractObserver:
         ])
         constr = cdef[3] if show_constr and len(cdef) > 3 else ""
         return f"{sqlname} {sqltype} {flags} {constr}"
+
+    def _cursor_table_ddl(self):
+        """Return SQL DDL statement for shared cursor table definition.
+        """
+        # each observer MAY have different paging key structure, so
+        # we use a JSON array to generically store page keys.
+        return f"""
+CREATE TABLE IF NOT EXISTS {sql_identifier(self.cursor_table_name)} (
+  tname TEXT PRIMARY KEY,
+  last_pos JSON NOT NULL
+) WITHOUT ROWID;"""
 
     def _table_ddl(self, tname, show_constr=True):
         """Return SQL DDL statement for table definition.
@@ -523,25 +539,20 @@ CREATE TABLE IF NOT EXISTS {sql_identifier(tname)} (
     def get_position(self, cur):
         """Get and return last_id, last_modified_at position.
         """
-        pos = self.sort_pos0
-        cols = ", ".join([ sql_identifier(cname) for cname in self.sort_cnames ])
-
-        def sortfield(cname):
-            field = sql_identifier(cname)
-            typ = self.sort_cname_sqlite_types.get(cname)
-            if typ is None:
-                return field
-            elif typ == 'DATETIME':
-                return f'DATETIME({field})'
-            else:
-                return f'CAST({field} AS {typ})'
-        
-        sort = ", ".join([ f"{sortfield(cname)} DESC" for cname in self.sort_cnames ])
-        for tname in [self.tname, self.tname_inbound]:
-            query =  f"SELECT {cols} FROM {tname} ORDER BY {sort} LIMIT 1"
-            cur.execute(query)
-            pos = next(cur, pos)
-        return pos
+        cur.execute(f"""
+SELECT last_pos
+FROM {sql_identifier(self.cursor_table_name)}
+WHERE tname = {sql_literal(self.tname)};""")
+        for row in cur:
+            # return stored position
+            pos = row[0]
+            return [
+                # convert from stored format to observer's source type
+                f(v)
+                for f, v in zip(self.sort_converters, pos)
+            ]
+        # else, return observer's raw initial pos0
+        return self.sort_pos0
 
     def get_counts(self, conn):
         """Return integer pair of counts for (replicated,inbound) records."""
@@ -605,6 +616,21 @@ DO UPDATE SET {setexprs};
                     """,
                     [ row[k] for k, *rest in self.column_defs ],
                                 )
+                # save position once per successfully stored page
+                cur.execute(f"""
+INSERT INTO {sql_identifier(self.cursor_table_name)} (tname, last_pos)
+VALUES(?, json(?))
+ON CONFLICT (tname)
+DO UPDATE SET last_pos = excluded.last_pos;
+                """,
+                [
+                    self.tname,
+                    [
+                        # adapt source position to JSON-safe types
+                        f(v)
+                        for f, v in zip(self.sort_adapters, pos)
+                    ]
+                ])
 
             if len(rows) < self.pagesize:
                 break

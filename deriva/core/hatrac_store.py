@@ -633,8 +633,9 @@ class _HatracTableObserver (AbstractObserver):
     
     """
     sort_cnames = ["modified_at", "id"]
-    sort_cname_sqlite_types = {"modified_at": "DATETIME", "id": "TEXT"}
     sort_pos0 = ["-infinity", 0]
+    sort_adapters = [ str, str ] # observer -> JSON-safe
+    sort_converters = [ str, int ] # JSON-safe -> observer
     hatrac_api = None
 
     def __init__(self, hatrac_store):
